@@ -1,109 +1,79 @@
 # Local BSC test cluster
 
-Three validators run on chain ID `714` by default. Use an isolated test host
-and disposable accounts. RPC listens on all interfaces.
-
-## Prerequisites
-
-`create-validator` requires Go 1.24+. Use Python 3.12 for genesis generation.
-
-| Tools | macOS reference versions |
-| --- | --- |
-| BSC geth | 1.8.2 (`ce9badd0`) |
-| Go | 1.27.4 |
-| Node.js / npm | 26.14.0 / 11.21.3 |
-| Python / Poetry | 3.12.16 / 2.5.2 |
-| Foundry / forge-std | 1.7.1 / 1.7.3 (fetched by `reset`) |
-| Solidity | 0.6.4 and 0.8.17 (tested with `solc-js`) |
-| Bash / Git / GNU Make | 3.2.57 / 2.50.1 / 3.81 |
-| jq / curl | 1.7.1 / 8.7.1 |
-| `openssl` CLI | LibreSSL 3.3.6 |
+Three validators on chain `714` by default. RPC binds to all interfaces. Use an isolated host and test keys.
 
 ## Quick start
 
-```bash
-git clone https://github.com/bnb-chain/node-deploy.git
-cd node-deploy
-(cd create-validator && go build)
-```
+Install the [dependencies](#dependencies). From the repo root, put BSC geth at `bin/geth` or set
+`useLatestBscClient=true` in `.env` to build it on reset.
 
-Place the BSC executable at `bin/geth` or set `useLatestBscClient=true` in `.env`
-to build it during reset. Building requires Make and the Go version in the
-client's `go.mod` (1.25.0 for `ce9badd0`).
-
-> **Reset deletes all of `.local/`, including wallets and chain data.**
-> It generates fresh keys and starts the cluster. Use `restart` to keep your keys.
+**`reset` deletes `.local/`, including keys and chain data.** Use `restart` to keep them.
 
 ```bash
-./bsc_cluster.sh reset
+(cd create-validator && go build) && ./bsc_cluster.sh reset
 ```
 
-## Verify block production
-
-Check validator 0 twice, five seconds apart. If the second height is no higher,
-check `.local/node0/bsc.log` and `.local/node0/bsc-node.log`.
+### Verify block production
 
 ```bash
-bsc_block_height() {
-  local height
-  height=$(curl -fsS --max-time 5 http://127.0.0.1:8545 \
-    -H 'Content-Type: application/json' \
-    -d '{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber","params":[]}' |
-    jq -er '.result // error(.error.message)') || return 1
-  printf '%d\n' "$height"
-}
-bsc_block_height && sleep 5 && bsc_block_height
+height() { ./bin/geth attach --exec eth.blockNumber http://127.0.0.1:8545; }
+height && sleep 5 && height
 ```
 
-## Send test transactions
+The second height should be higher. Otherwise check `.local/node0/bsc.log` and `.local/node0/bsc-node.log`.
 
-Run either command from the repository root. The funded account in `.local/holder/`
-sends self-transfers until you press Ctrl+C.
+### Test transactions
+
+Run one at a time. Both send self-transfers from the funded `.local/holder/` account until Ctrl+C.
 
 ```bash
-(cd txbot && go run .)    # Normal transactions
-(cd txblob && go run .)   # Blob transactions
+(cd txbot && go run .)    # Normal
+(cd txblob && go run .)   # Blob
 ```
 
-Both tools ignore `.env` and default to `127.0.0.1:8545` on chain `714`.
-Use `--endpoint` to change RPC. Only `txbot` honors `--chainId`.
+Both ignore `.env` and default to `--endpoint http://127.0.0.1:8545` on chain `714`.
+Only `txbot` honors `--chainId`.
 
-## Manage nodes
+## Nodes
 
-Run `./bsc_cluster.sh restart`, `./bsc_cluster.sh stop` or `./bsc_cluster.sh start`.
-Append a zero-based validator index if needed. Process matching during `stop`,
-`restart` and `reset` can affect other nodes.
-
-## Full and snap sync
-
-Let validators produce a few hundred blocks before testing snap sync.
+Use `./bsc_cluster.sh restart`, `start` or `stop` with an optional zero-based validator index.
+`stop`, `restart` and `reset` can affect other geth processes.
 
 ```bash
-./bsc_fullnode.sh reset 0 full
-./bsc_fullnode.sh reset 1 snap
+./bsc_fullnode.sh reset 0 full  # RPC 8600
+./bsc_fullnode.sh reset 1 snap  # RPC 8601, after a few hundred blocks
 ```
 
-On port `8600 + index`, check that `eth_syncing` returns `false` and block hashes
-match a validator at the same height. Logs are in `.local/fullnode/`.
-Replace `reset` with `restart`, `stop` or `clean` to manage a node.
+Check that `eth_syncing` returns `false` and block hashes match a validator at the same height.
+Use `restart`, `stop` or `clean` in place of `reset`. Logs are in `.local/fullnode/`.
 
 ## Configuration
 
-Override [defaults](.env.example) in `.env` and edit [config.toml](config.toml) before reset.
+Before reset, override [.env.example](.env.example) in `.env` or edit [config.toml](config.toml).
 
-- Setting `INIT_HOLDER` to a public address skips wallet generation.
-  Pass `--keystore <file> --password-file <file>` after `go run .`.
-- MEV defaults to the generated holder. Use `[[Eth.Miner.Mev.Builders]]` for a custom list.
-- Under `[Eth.Miner.Mev]`, `Builders = []` disables automatic access and
-  `GRPCPort` sets the base port (default `18545` on supported clients).
+- A public address in `INIT_HOLDER` skips holder generation. Pass `--keystore <file> --password-file <file>` after `go run .`.
+- MEV defaults to the generated holder. Set `Builders = []` under `[Eth.Miner.Mev]` to disable this or define `[[Eth.Miner.Mev.Builders]]`.
+  The base `GRPCPort` defaults to `18545` on supported clients.
 
 ## Upgrade an existing cluster
 
-Treat keys from Git history as exposed. Keep wallets, passwords and `.env` out of Git.
+Treat keys in Git history as exposed. Never commit wallets, passwords or `.env`.
 
-- **Keep the chain.** Before `restart`, remove the old builder from saved configs
-  under `.local/`. For snap sync, set `SnapshotCache = 64` under `[Eth]` on validators
-  with a zero cache. If `.local/holder/` is missing, fund a new test account and
-  pass both wallet flags.
-- **Rotate keys.** Clear `INIT_HOLDER` and run `reset`. Update scripts to read
-  `.local/node<N>/` instead of `keys/` and refresh address and node ID allowlists.
+- **Keep the chain.** Remove the old MEV builder from saved configs in `.local/` before `restart`.
+  For snap sync, set `SnapshotCache = 64` under `[Eth]` on validators with zero cache.
+  If `.local/holder/` is missing, fund a new test account and pass both wallet flags.
+- **Rotate keys.** Clear `INIT_HOLDER` and run `reset`. Switch scripts from `keys/` to `.local/node<N>/` and refresh address and node ID allowlists.
+
+## Dependencies
+
+Use Go 1.24+ and Python 3.12. Building geth requires Make and the Go version in its `go.mod` (1.25.0 for `ce9badd0`).
+
+| Tools | macOS reference versions |
+| --- | --- |
+| BSC geth / Go | 1.8.2 (`ce9badd0`) / 1.27.4 |
+| Node.js / npm | 26.14.0 / 11.21.3 |
+| Python / Poetry | 3.12.16 / 2.5.2 |
+| Foundry / forge-std | 1.7.1 / 1.7.3 (`reset` fetches forge-std) |
+| Solidity | 0.6.4 and 0.8.17 (batched `solc-js` builds) |
+| Bash / Git / GNU Make | 3.2.57 / 2.50.1 / 3.81 |
+| jq / curl / `openssl` | 1.7.1 / 8.7.1 / LibreSSL 3.3.6 |
