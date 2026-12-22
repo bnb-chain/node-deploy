@@ -17,50 +17,14 @@ size=$((BSC_CLUSTER_SIZE))
 stateScheme="hash"
 dbEngine="leveldb"
 gcmode="full"
+sleepBeforeStart=15
 sleepAfterStart=10
 
-# Older clusters have no PID files. Identify the processes by their exact
-# executable, config and data paths, including the workspace they belong to.
-function stop_cluster_nodes() {
-    local action=$1 target=$2 root="${workspace}/.local"
-    local processes pid cmd relative dir binary index deadline
-    local -a pids=()
-
-    processes=$(ps -axww -o pid= -o command=)
-    while read -r pid cmd; do
-        [[ "$cmd" == "$root/"* ]] || continue
-        relative=${cmd#"$root/"}
-        if [[ "$relative" =~ ^(node|sentry|fullnode)([0-9]+)/ ]]; then
-            index=${BASH_REMATCH[2]}
-            dir="$root/${BASH_REMATCH[1]}$index"
-            [[ -z "$target" || "$dir" == "$root/node$target" ]] || continue
-            binary="$dir/geth$index"
-        elif [[ "$action" == reset && "$relative" =~ ^fullnode/node([0-9]+)/geth-[0-9]+-(full|snap)[[:space:]] ]]; then
-            # Only reset deletes the standalone nodes' data under .local/.
-            index=${BASH_REMATCH[1]}
-            dir="$root/fullnode/node$index"
-            binary="$dir/geth-$index-${BASH_REMATCH[2]}"
-        else
-            continue
-        fi
-        [[ "$cmd" == "$binary --config $dir/config.toml "* && " $cmd " == *" --datadir $dir "* ]] || continue
-        # The process may have exited or its PID may have been reused.
-        [[ "$(ps -ww -p "$pid" -o command=)" == "$cmd" ]] || continue
-        kill "$pid"
-        pids+=("$pid")
-    done <<< "$processes"
-
-    # Wait for the databases to close before starting or replacing nodes.
-    deadline=$((SECONDS + 30))
-    for pid in "${pids[@]}"; do
-        while kill -0 "$pid" 2>/dev/null; do
-            if (( SECONDS >= deadline )); then
-                echo "Timed out waiting for geth PID $pid to stop" >&2
-                return 1
-            fi
-            sleep 1
-        done
-    done
+# stop geth client
+function exit_previous() {
+    ValIdx=$1
+    ps -ef  | grep geth$ValIdx | grep config |awk '{print $2}' | xargs kill
+    sleep ${sleepBeforeStart}
 }
 
 function create_accounts() {
@@ -314,7 +278,7 @@ function native_start() {
             $base $base $((6060+i*2)) $((7060+i*2))
     done
 
-    if [[ -z "$1" && "${EnableSentryNode}" == true ]]; then
+    if [ ${EnableSentryNode} = true ]; then
         sleep 10
         for ((i=0; i<size; i++)); do
             datadir="${workspace}/.local/sentry${i}"
@@ -326,7 +290,7 @@ function native_start() {
         done
     fi
 
-    if [[ -z "$1" && "${EnableFullNode}" == true ]]; then
+    if [ ${EnableFullNode} = true ]; then
         datadir="${workspace}/.local/fullnode0"
         cp ${workspace}/bin/geth ${datadir}/geth0
 
@@ -350,11 +314,6 @@ function register_stakehub(){
 
 CMD=$1
 ValidatorIdx=$2
-if [[ -n "$ValidatorIdx" && "$CMD" != reset ]] &&
-    [[ ! "$ValidatorIdx" =~ ^(0|[1-9][0-9]*)$ || "$ValidatorIdx" -ge "$size" ]]; then
-    echo "Invalid validator index: $ValidatorIdx" >&2
-    exit 1
-fi
 case ${CMD} in
 reset)
     if [[ -n "${INIT_HOLDER}" && ! "${INIT_HOLDER}" =~ ^0x[0-9a-fA-F]{40}$ ]]; then
@@ -366,7 +325,7 @@ reset)
         echo "Cluster reset requires the BSC client at bin/geth, openssl and jq" >&2
         exit 1
     fi
-    stop_cluster_nodes reset ""
+    exit_previous
     create_accounts
     reset_genesis
     prepare_config
@@ -375,14 +334,14 @@ reset)
     register_stakehub
     ;;
 stop)
-    stop_cluster_nodes stop "$ValidatorIdx"
+    exit_previous $ValidatorIdx
     ;;
 start)
-    native_start "$ValidatorIdx"
+    native_start $ValidatorIdx
     ;;
 restart)
-    stop_cluster_nodes restart "$ValidatorIdx"
-    native_start "$ValidatorIdx"
+    exit_previous $ValidatorIdx
+    native_start $ValidatorIdx
     ;;
 *)
     echo "Usage: bsc_cluster.sh | reset | stop [vidx]| start [vidx]| restart [vidx]"
