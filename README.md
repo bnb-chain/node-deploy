@@ -70,9 +70,10 @@ Use `--endpoint` to change RPC. Only `txbot` honors `--chainId`.
 
 ## Manage nodes
 
-Run `./bsc_cluster.sh restart`, `./bsc_cluster.sh stop` or `./bsc_cluster.sh start`.
-Append a zero-based validator index if needed. Process matching during `stop`,
-`restart` and `reset` can affect other nodes.
+Use `./bsc_cluster.sh start`, `stop` or `restart` for validators, sentries and the
+built-in full node. Append a zero-based index to target one validator.
+Standalone full and snap nodes keep running during `stop` and `restart`.
+Only `reset` stops them and deletes their data with the rest of `.local/`.
 
 ## Full and snap sync
 
