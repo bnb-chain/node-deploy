@@ -1,25 +1,26 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
-	"errors"
 	"flag"
 	"fmt"
+	"log"
 	"math/big"
+	"os"
 	"time"
 
+	"github.com/ethereum/go-ethereum/accounts/keystore"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
-	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/ethclient"
 	"github.com/ethereum/go-ethereum/params"
 )
 
 var (
-	account, _ = fromHexKey("59ba8068eb256d520179e903f43dacf6d8d57d72bd306e1bd603fdb8c8da10e8")
-	toAddr     = common.HexToAddress("0x04d63aBCd2b9b1baa327f2Dda0f873F197ccd186")
-
+	keyFile      = flag.String("keystore", "", "Path to an encrypted account JSON file")
+	passwordFile = flag.String("password-file", "", "Path to the account password file")
 	endpointFlag = flag.String("endpoint", "http://127.0.0.1:8545", "The endpoint of the chain")
 	chainIdFlag  = flag.Int64("chainId", 714, "The chainId of the chain")
 	chainId      *big.Int
@@ -27,18 +28,37 @@ var (
 
 func main() {
 	flag.Parse()
+	if *keyFile == "" || *passwordFile == "" {
+		log.Fatal("both --keystore and --password-file are required")
+	}
+	keyJSON, err := os.ReadFile(*keyFile)
+	if err != nil {
+		log.Fatal(err)
+	}
+	password, err := os.ReadFile(*passwordFile)
+	if err != nil {
+		log.Fatal(err)
+	}
+	account, err := keystore.DecryptKey(keyJSON, string(bytes.TrimRight(password, "\r\n")))
+	if err != nil {
+		log.Fatal("cannot unlock transaction keystore")
+	}
+
 	chainId = big.NewInt(*chainIdFlag)
-	c, _ := ethclient.Dial(*endpointFlag)
+	c, err := ethclient.Dial(*endpointFlag)
+	if err != nil {
+		log.Fatal("cannot connect to the RPC endpoint")
+	}
 	t := time.NewTicker(200 * time.Millisecond)
 	for {
 		select {
 		case <-t.C:
-			nonce, err := c.PendingNonceAt(context.Background(), account.addr)
+			nonce, err := c.PendingNonceAt(context.Background(), account.Address)
 			if err != nil {
 				fmt.Println(err)
 				continue
 			}
-			hash, err := sendEther(c, account, toAddr, big.NewInt(1), nonce)
+			hash, err := sendEther(c, account.PrivateKey, account.Address, big.NewInt(1), nonce)
 			if err != nil {
 				fmt.Println(err)
 				continue
@@ -48,17 +68,12 @@ func main() {
 	}
 }
 
-type ExtAcc struct {
-	Key  *ecdsa.PrivateKey
-	addr common.Address
-}
-
-func sendEther(client *ethclient.Client, fromEO ExtAcc, toAddr common.Address, value *big.Int, nonce uint64) (common.Hash, error) {
+func sendEther(client *ethclient.Client, key *ecdsa.PrivateKey, toAddr common.Address, value *big.Int, nonce uint64) (common.Hash, error) {
 	gasLimit := uint64(3e4)
 	gasPrice := big.NewInt(params.GWei * 10)
 
 	tx := types.NewTransaction(nonce, toAddr, value, gasLimit, gasPrice, nil)
-	signedTx, err := types.SignTx(tx, types.NewEIP155Signer(chainId), fromEO.Key)
+	signedTx, err := types.SignTx(tx, types.NewEIP155Signer(chainId), key)
 	if err != nil {
 		return common.Hash{}, err
 	}
@@ -68,19 +83,4 @@ func sendEther(client *ethclient.Client, fromEO ExtAcc, toAddr common.Address, v
 	}
 	txhash := signedTx.Hash()
 	return txhash, nil
-}
-
-func fromHexKey(hexkey string) (ExtAcc, error) {
-	key, err := crypto.HexToECDSA(hexkey)
-	if err != nil {
-		return ExtAcc{}, err
-	}
-	pubKey := key.Public()
-	pubKeyECDSA, ok := pubKey.(*ecdsa.PublicKey)
-	if !ok {
-		err = errors.New("publicKey is not of type *ecdsa.PublicKey")
-		return ExtAcc{}, err
-	}
-	addr := crypto.PubkeyToAddress(*pubKeyECDSA)
-	return ExtAcc{key, addr}, nil
 }

@@ -10,12 +10,14 @@ Before proceeding to the next steps, please ensure that the following packages a
 - python3 3.12.x
 - poetry
 - jq
+- openssl
 
 
 ## Quick Start
 1. Clone this repository
 ```bash
 git clone https://github.com/bnb-chain/node-deploy.git
+cd node-deploy
 ```
 
 2. For the first time, please execute the following command
@@ -27,27 +29,40 @@ pip3 install -r requirements.txt
 
 ```bash
 # This tool is used to register the validators into StakeHub.
-cd create-validator
-go build
+(cd create-validator && go build)
 ```
 
-4. Configure the cluster
-```
-  You can configure the cluster by modifying the following files:
-   - `config.toml`
-   - `genesis/genesis-template.json`
-   - `genesis/scripts/init_holders.template`
-   - `.env`
-```
+4. Configure the local test cluster
+
+The scripts load defaults from `.env.example`. To override them, create a local
+`.env` and set only the values you want to change. Put a BSC build of `geth`
+in `bin/geth` or set `useLatestBscClient=true` to build it during reset.
+You can also edit `config.toml`, `genesis/genesis-template.json` and
+`genesis/scripts/init_holders.template`.
+
+**Reset deletes the entire `.local/` directory and generates fresh keys.**
+Each validator gets its own account, BLS wallet and password. Geth generates
+each node's P2P identity. By default, reset also creates a funded account in
+`.local/holder/` for the transaction tools. Set `INIT_HOLDER` to a public
+address in `.env` to use your own account instead. Start and restart reuse
+the existing keys.
+
+For BSC clients with MEV gRPC support, reset assigns each node a separate
+port starting at `18545`. To choose another starting port, set `GRPCPort`
+under `[Eth.Miner.Mev]` in `config.toml`.
+
+Use disposable test accounts only. The local password files are stored next
+to the wallets. Keep `.env`, `.local/` and any backups out of Git. Treat all
+keys and passwords from earlier commits as exposed.
 
 5. Setup all nodes.
 two different ways, choose as you like.
 ```bash
-bash -x ./bsc_cluster.sh reset # will reset the cluster and start
+bash ./bsc_cluster.sh reset # will reset the cluster and start
 # The 'vidx' parameter is optional. If provided, its value must be in the range [0, ${BSC_CLUSTER_SIZE}). If omitted, it affects all clusters.
-bash -x ./bsc_cluster.sh stop [vidx] # Stops the cluster
-bash -x ./bsc_cluster.sh start [vidx] # only start the cluster
-bash -x ./bsc_cluster.sh restart [vidx] # start the cluster after stopping it
+bash ./bsc_cluster.sh stop [vidx] # Stops the cluster
+bash ./bsc_cluster.sh start [vidx] # only start the cluster
+bash ./bsc_cluster.sh restart [vidx] # start the cluster after stopping it
 ```
 
 6. Setup a full node.
@@ -77,14 +92,17 @@ You can see the logs in `.local/fullnode`.
 Generally, you need to wait for the validator to produce a certain amount of blocks before starting the full/snap syncing test, such as 1000 blocks.
 
 ## Background transactions
-```bash
-## normal tx
-cd txbot
-go build
-./air-drops
 
-## blob tx
-cd txblob
-go build
-./txblob
+Run either example from the repository root after a reset. Each tool sends
+transactions to the signing account itself. If you set `INIT_HOLDER`, use
+the paths to that account's encrypted geth keystore and password file.
+
+```bash
+# Normal transactions
+(cd txbot && go build)
+./txbot/air-drops --keystore .local/holder/keystore/* --password-file .local/holder/password.txt
+
+# Blob transactions
+(cd txblob && go build)
+./txblob/txblob --keystore .local/holder/keystore/* --password-file .local/holder/password.txt
 ```

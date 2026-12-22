@@ -4,6 +4,16 @@
 /bin/tool
 /bin/bootnode
 /create-validator/create-validator
+/txbot/air-drops
+/txblob/txblob
+
+.env
+.env.*
+!.env.example
+/keys/
+nodekey
+password.txt
+keystore/
 
 .local/
 

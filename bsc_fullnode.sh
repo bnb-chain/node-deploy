@@ -6,7 +6,10 @@ set -e
 
 basedir=$(cd `dirname $0`; pwd)
 workspace=${basedir}
-source ${workspace}/.env
+source "${workspace}/.env.example"
+if [[ -f "${workspace}/.env" ]]; then
+    source "${workspace}/.env"
+fi
 
 stateScheme="path"
 syncmode="full"
