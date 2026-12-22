@@ -1,6 +1,9 @@
 module txblob
 
+replace github.com/bnb-chain/node-deploy/txwallet => ../txwallet
+
 require (
+	github.com/bnb-chain/node-deploy/txwallet v0.0.0
 	github.com/consensys/gnark-crypto v0.12.1
 	github.com/crate-crypto/go-kzg-4844 v0.7.0
 	github.com/ethereum/go-ethereum v1.13.10

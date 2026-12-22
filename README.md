@@ -93,16 +93,21 @@ Generally, you need to wait for the validator to produce a certain amount of blo
 
 ## Background transactions
 
-Run either example from the repository root after a reset. Each tool sends
-transactions to the signing account itself. If you set `INIT_HOLDER`, use
-the paths to that account's encrypted geth keystore and password file.
+After a default reset, both tools read the generated account from
+`.local/holder/keystore/` and its password from `.local/holder/password.txt`.
+Run either example from the repository root. Each tool sends transactions
+to the signing account itself.
 
 ```bash
 # Normal transactions
 (cd txbot && go build)
-./txbot/air-drops --keystore .local/holder/keystore/* --password-file .local/holder/password.txt
+./txbot/air-drops
 
 # Blob transactions
 (cd txblob && go build)
-./txblob/txblob --keystore .local/holder/keystore/* --password-file .local/holder/password.txt
+./txblob/txblob
 ```
+
+You can also run `go run .` from `txbot/` or `txblob/`. Use `--keystore` or
+`--password-file` to override either path. If you set `INIT_HOLDER` before
+reset, no holder wallet is generated. Supply both flags for your own account.

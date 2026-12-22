@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/rand"
@@ -9,9 +8,9 @@ import (
 	"fmt"
 	"log"
 	"math/big"
-	"os"
 	"time"
 
+	"github.com/bnb-chain/node-deploy/txwallet"
 	"github.com/ethereum/go-ethereum/accounts/keystore"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
@@ -27,8 +26,8 @@ import (
 // todo do the same for sending blob transaction
 
 var (
-	keyFile      = flag.String("keystore", "", "Path to an encrypted account JSON file")
-	passwordFile = flag.String("password-file", "", "Path to the account password file")
+	keyFile      = flag.String("keystore", "", "Encrypted account file (default: generated key in .local/holder/keystore/)")
+	passwordFile = flag.String("password-file", "", "Account password file (default: .local/holder/password.txt)")
 	endpointFlag = flag.String("endpoint", "http://127.0.0.1:8545", "The endpoint of the chain")
 	chainIdFlag  = flag.Int64("chainId", 714, "The chainId of the chain")
 	chainId      *big.Int
@@ -41,18 +40,11 @@ var (
 
 func main() {
 	flag.Parse()
-	if *keyFile == "" || *passwordFile == "" {
-		log.Fatal("both --keystore and --password-file are required")
-	}
-	keyJSON, err := os.ReadFile(*keyFile)
+	keyJSON, password, err := txwallet.Read(*keyFile, *passwordFile)
 	if err != nil {
 		log.Fatal(err)
 	}
-	password, err := os.ReadFile(*passwordFile)
-	if err != nil {
-		log.Fatal(err)
-	}
-	account, err := keystore.DecryptKey(keyJSON, string(bytes.TrimRight(password, "\r\n")))
+	account, err := keystore.DecryptKey(keyJSON, password)
 	if err != nil {
 		log.Fatal("cannot unlock transaction keystore")
 	}
