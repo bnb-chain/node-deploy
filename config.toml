@@ -7,6 +7,8 @@ DatabaseCache = 512
 DatabaseFreezer = ""
 TrieCleanCache = 256
 TrieDirtyCache = 256
+# Validators need a nonzero cache to serve state to snap-sync peers.
+SnapshotCache = 64
 TriesInMemory = 128
 TrieTimeout = 3600000000000
 EnablePreimageRecording = false
@@ -24,8 +26,8 @@ GreedyMergeTx = true
 BuilderFeeCeil= "0"
 ValidatorCommission = 1000
 
-[[Eth.Miner.Mev.Builders]]
-Address = "0x04d63aBCd2b9b1baa327f2Dda0f873F197ccd186"
+# With no explicit Builders list, reset authorizes the generated holder.
+# Set Builders = [] here to disable that default.
 
 [Eth.TxPool]
 Locals = []

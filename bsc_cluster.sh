@@ -140,6 +140,14 @@ function prepare_config() {
 
 function initNetwork() {
     cd ${workspace}
+    # Keep the template unchanged. Never implicitly trust an external INIT_HOLDER.
+    local networkConfig="${workspace}/.local/config.toml"
+    cp "${workspace}/config.toml" "$networkConfig"
+    if [[ -d "${workspace}/.local/holder" ]] &&
+        ! grep -Eq '^[[:space:]]*(\[\[Eth\.Miner\.Mev\.Builders\]\]|Builders[[:space:]]*=)' "$networkConfig"; then
+        printf '\n[[Eth.Miner.Mev.Builders]]\nAddress = "%s"\n' "$INIT_HOLDER" >> "$networkConfig"
+    fi
+
     # geth init-network generates a nodekey in each node's data directory.
     init_extra_args=""
     if [ ${EnableSentryNode} = true ]; then
@@ -162,7 +170,7 @@ function initNetwork() {
             init_extra_args="${init_extra_args} --init.evn-validator-whitelist"
         fi
     fi
-    ${workspace}/bin/geth init-network --init.dir ${workspace}/.local --init.size=${size} --config ${workspace}/config.toml ${init_extra_args} ${workspace}/genesis/genesis.json
+    ${workspace}/bin/geth init-network --init.dir ${workspace}/.local --init.size=${size} --config "$networkConfig" ${init_extra_args} ${workspace}/genesis/genesis.json
     # Newer clients start a MEV gRPC server on the same port for every node.
     # Older clients reject GRPCPort in their TOML config.
     if "${workspace}/bin/geth" --help | grep -q -- '--mev.grpc.disable'; then
