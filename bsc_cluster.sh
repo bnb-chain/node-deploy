@@ -2,16 +2,24 @@
 
 # Exit script on error
 set -e
+umask 077
 
 basedir=$(
     cd $(dirname $0)
     pwd
 )
 workspace=${basedir}
-source ${workspace}/.env
-source ${workspace}/qa-env-resource/machines_meta.sh # including machine ips and ids, don't upload!!!
+source "${workspace}/.env.example"
+if [[ -f "${workspace}/.env" ]]; then
+    source "${workspace}/.env"
+fi
+source "${workspace}/qa-env-resource/machines_meta.sh"
 validator_ips=(${validator_ips_comma//,/ })
 size=${#validator_ips[@]}
+if [[ "$size" == 0 && ( "$1" == reset || "$1" == remote_* || "$1" == register_stakehub ) ]]; then
+    echo "Set validator_ips_comma in qa-env-resource/machines_meta.sh first" >&2
+    exit 1
+fi
 stateScheme="hash"
 dbEngine="leveldb"
 gcmode="full"
@@ -26,13 +34,26 @@ function exit_previous() {
     sleep ${sleepBeforeStart}
 }
 
-function create_validator() {
-    rm -rf ${workspace}/.local
-    mkdir -p ${workspace}/.local
+function create_accounts() {
+    local geth="${workspace}/bin/geth"
+    local root="${workspace}/.local"
+    local datadir
+    rm -rf "${root}"
+    mkdir "${root}"
+
+    if [[ -z "${INIT_HOLDER}" ]]; then
+        mkdir "${root}/holder"
+        openssl rand -hex 32 > "${root}/holder/password.txt"
+        "${geth}" --datadir "${root}/holder" account new --password "${root}/holder/password.txt"
+        INIT_HOLDER="0x$(jq -er .address "${root}/holder/keystore/"*)"
+    fi
 
     for ((i = 0; i < size; i++)); do
-        cp -r ${workspace}/keys/validator${i} ${workspace}/.local/
-        cp -r ${workspace}/keys/bls${i} ${workspace}/.local/
+        datadir="${root}/node${i}"
+        mkdir "${datadir}"
+        openssl rand -hex 32 > "${datadir}/password.txt"
+        "${geth}" --datadir "${datadir}" account new --password "${datadir}/password.txt"
+        "${geth}" --datadir "${datadir}" bls account new --blspassword "${datadir}/password.txt"
     done
 }
 
@@ -60,65 +81,34 @@ function reset_genesis() {
     mv genesis-template.json.bk genesis-template.json
     mv scripts/init_holders.template.bk scripts/init_holders.template
 
-    # poetry install --no-root
     npm install
     rm -rf lib/forge-std
-    forge install --no-git foundry-rs/forge-std@v1.7.3
-    cd lib/forge-std/lib
-    rm -rf ds-test
-    git clone https://github.com/dapphub/ds-test
+    git clone --depth 1 --branch v1.7.3 --recurse-submodules --shallow-submodules \
+        https://github.com/foundry-rs/forge-std.git lib/forge-std
 }
 
 function prepare_config() {
     rm -f ${workspace}/genesis/validators.conf
 
+    # The Solidity templates require a checksummed address literal.
+    cd "${workspace}/genesis"
+    INIT_HOLDER=$(node -p 'require("web3").utils.toChecksumAddress(process.argv[1])' "${INIT_HOLDER}")
+
     passedHardforkTime=$(expr $(date +%s) + ${PASSED_FORK_DELAY})
     echo "passedHardforkTime "${passedHardforkTime} > ${workspace}/.local/hardforkTime.txt
     initHolders=${INIT_HOLDER}
     for ((i = 0; i < size; i++)); do
-        for f in ${workspace}/.local/validator${i}/keystore/*; do
-            cons_addr="0x$(cat ${f} | jq -r .address)"
-            initHolders=${initHolders}","${cons_addr}
-            fee_addr=${cons_addr}
-        done
-
         targetDir=${workspace}/.local/node${i}
-        mkdir -p ${targetDir} && cd ${targetDir}
-        cp ${workspace}/keys/password.txt ./
+        cd "${targetDir}"
+        cons_addr="0x$(jq -er .address keystore/*)"
+        initHolders="${initHolders},${cons_addr}"
+        fee_addr=${cons_addr}
         cp ${workspace}/.local/hardforkTime.txt ./
-        cp ${workspace}/qa-env-resource/* ./ && rm -f upgrade-single*
-        sed -i -e "s/{{validatorAddr}}/${cons_addr}/g"  chaind.sh && rm -f chaind.sh.bak
         bbcfee_addrs=${fee_addr}
         powers="0x000001d1a94a2000" #2000000000000
-        mv ${workspace}/.local/bls${i}/bls ./ && rm -rf ${workspace}/.local/bls${i}
-        vote_addr=0x$(cat ./bls/keystore/*json | jq .pubkey | sed 's/"//g')
+        vote_addr="0x$(jq -er .pubkey bls/keystore/*json)"
         echo "${cons_addr},${bbcfee_addrs},${fee_addr},${powers},${vote_addr}" >> ${workspace}/genesis/validators.conf
-        if [ ${EnableSentryNode} = true ]; then
-            targetDir=${workspace}/.local/sentry${i}
-            mkdir -p ${targetDir} && cd ${targetDir}
-            cp ${workspace}/.local/hardforkTime.txt ./
-            cp ${workspace}/qa-env-resource/* ./ && rm -f upgrade-single*
-            sed -i -e '/--mine/d' chaind.sh
-            sed -i -e 's/workdir="validator"/workdir="sentry"/g' chaind.sh
-            sed -i -e 's/bin="bsc"/bin="sentry"/g' chaind.sh
-            sed -i -e "s/portInc=0/portInc=2/g" chaind.sh
-            rm -f chaind.sh.bak
-            sed -i -e 's/workdir="validator"/workdir="sentry"/g' init.sh
-            sed -i -e 's/bin="bsc"/bin="sentry"/g' init.sh
-            rm -f init.sh.bak
-            mv bsc.service sentry.service
-            sed -i -e 's/validator/sentry/g' sentry.service
-            sed -i -e 's/bsc/sentry/g' sentry.service
-            rm -f sentry.service.bak
-        fi
     done
-    if [ ${EnableFullNode} = true ]; then
-        targetDir=${workspace}/.local/fullnode0
-        mkdir -p ${targetDir} && cd ${targetDir}
-        cp ${workspace}/.local/hardforkTime.txt ./
-        cp ${workspace}/qa-env-resource/* ./ && rm -f upgrade-single*
-        sed -i -e '/--mine/d' chaind.sh && rm -f chaind.sh.bak
-    fi
     rm -f ${workspace}/.local/hardforkTime.txt
 
     cd ${workspace}/genesis/
@@ -148,22 +138,50 @@ function prepare_config() {
     cp genesis-dev.json genesis.json
 }
 
+# Render the QA service files without copying the machine inventory to the nodes.
+function prepare_qa_node() (
+    cd "$1"
+    cp "${workspace}"/qa-env-resource/{chaind.sh,init.sh,bsc.service} .
+    if [[ "$2" == validator ]]; then
+        local address
+        address=$(jq -er .address keystore/*)
+        sed -i -e "s/{{validatorAddr}}/0x${address}/g" chaind.sh
+    else
+        cp "${workspace}/.local/node0/hardforkTime.txt" .
+        sed -i -e '/--mine/d' chaind.sh
+    fi
+    if [[ "$2" == sentry ]]; then
+        sed -i -e 's/workdir="validator"/workdir="sentry"/g
+            s/bin="bsc"/bin="sentry"/g
+            s/portInc=0/portInc=2/g' chaind.sh init.sh
+        sed -e 's/validator/sentry/g' -e 's/bsc/sentry/g' bsc.service > sentry.service
+        rm -f bsc.service
+    fi
+
+    [[ "$CMD" != remote_reset_config ]] || return 0
+    local scheme=path engine=pebble
+    if [[ "$1" == "${workspace}/.local/node0" ]]; then
+        scheme=$stateScheme
+        engine=$dbEngine
+    fi
+    "${workspace}/bin/geth" --datadir "$1" init --state.scheme "$scheme" --db.engine "$engine" \
+        "${workspace}/genesis/genesis.json" > init.log 2>&1
+    rm -f ./*bsc.log*
+)
+
 function initNetwork() {
     cd ${workspace}
-    for ((i = 0; i < size; i++)); do
-        mkdir ${workspace}/.local/node${i}/geth
-        cp ${workspace}/keys/validator-nodekey${i} ${workspace}/.local/node${i}/geth/nodekey
-        mv ${workspace}/.local/validator${i}/keystore ${workspace}/.local/node${i}/ && rm -rf ${workspace}/.local/validator${i}
-        if [ ${EnableSentryNode} = true ]; then
-            mkdir ${workspace}/.local/sentry${i}/geth
-            cp ${workspace}/keys/sentry-nodekey${i} ${workspace}/.local/sentry${i}/geth/nodekey
-        fi
-    done
-    if [ ${EnableFullNode} = true ]; then
-        mkdir ${workspace}/.local/fullnode0/geth
-        cp ${workspace}/keys/fullnode-nodekey0 ${workspace}/.local/fullnode0/geth/nodekey
+    # Keep the template unchanged. Never implicitly trust an external INIT_HOLDER.
+    local networkConfig="${workspace}/.local/config.toml"
+    cp "${workspace}/qa-env-resource/config.toml" "$networkConfig"
+    if [[ -d "${workspace}/.local/holder" ]] &&
+        ! grep -Eq '^[[:space:]]*(\[\[Eth\.Miner\.Mev\.Builders\]\]|Builders[[:space:]]*=)' "$networkConfig"; then
+        local holder
+        holder=$(jq -er .address "${workspace}/.local/holder/keystore/"*)
+        printf '\n[[Eth.Miner.Mev.Builders]]\nAddress = "0x%s"\n' "$holder" >> "$networkConfig"
     fi
-    
+
+    # geth init-network generates a nodekey in each node's data directory.
     init_extra_args=""
     if [ ${EnableSentryNode} = true ]; then
         init_extra_args="--init.sentrynode-size ${size} --init.sentrynode-ips ${sentry_ips_comma}"
@@ -185,10 +203,34 @@ function initNetwork() {
             init_extra_args="${init_extra_args} --init.evn-validator-whitelist"
         fi
     fi
-    ${workspace}/bin/geth init-network --init.dir ${workspace}/.local --init.size=${size} --init.ips "${validator_ips_comma}" --config ${workspace}/qa-env-resource/config.toml ${init_extra_args} ${workspace}/genesis/genesis.json
+    local genesis="${workspace}/genesis/genesis.json"
+    if [[ "$CMD" == remote_reset_config ]]; then
+        genesis="${workspace}/.local/genesis.json"
+        cp "${workspace}/.local/node0/genesis.json" "$genesis"
+    fi
+    "${workspace}/bin/geth" init-network --init.dir "${workspace}/.local" --init.size="${size}" \
+        --init.ips "${validator_ips_comma}" --config "$networkConfig" ${init_extra_args} "$genesis"
+    # Newer clients start a MEV gRPC server on the same port for every node.
+    # Older clients reject GRPCPort in their TOML config.
+    if "${workspace}/bin/geth" --help | grep -q -- '--mev.grpc.disable'; then
+        local config grpcPort
+        grpcPort=$(awk '/^GRPCPort = / {print $3; exit}' "${workspace}/.local/node0/config.toml")
+        grpcPort=${grpcPort:-18545}
+        for config in "${workspace}"/.local/{node,sentry,fullnode}*/config.toml; do
+            [[ -f "$config" ]] || continue
+            awk -v port="$grpcPort" '
+                /^GRPCPort = / {next}
+                {print}
+                /^\[Eth\.Miner\.Mev\]$/ {print "GRPCPort = " port}
+            ' "$config" > "$config.tmp"
+            mv "$config.tmp" "$config"
+            grpcPort=$((grpcPort + 1))
+        done
+    fi
     rm -f ${workspace}/*bsc.log*
     for ((i = 0; i < size; i++)); do
         sed -i -e '/"<nil>"/d' ${workspace}/.local/node${i}/config.toml
+        prepare_qa_node "${workspace}/.local/node${i}" validator
         local node_config="${workspace}/.local/node${i}/config.toml"
         local private_ip="${validator_ips[i]}"
         # Use the public IP when configured, otherwise use the private IP.
@@ -202,15 +244,6 @@ function initNetwork() {
             "s|^SentryURL[[:space:]]*=.*|SentryURL = \"http://${sentry_ip}:8546\"|" \
             "${node_config}"
 
-        # init genesis
-        initLog=${workspace}/.local/node${i}/init.log
-        if  [ $i -eq 0 ] ; then
-            ${workspace}/bin/geth --datadir ${workspace}/.local/node${i} init --state.scheme ${stateScheme} --db.engine ${dbEngine} ${workspace}/genesis/genesis.json  > "${initLog}" 2>&1
-        else
-            ${workspace}/bin/geth --datadir ${workspace}/.local/node${i} init --state.scheme path --db.engine pebble ${workspace}/genesis/genesis.json  > "${initLog}" 2>&1
-        fi
-        rm -f ${workspace}/.local/node${i}/*bsc.log*
-
         if [ ${EnableSentryNode} = true ]; then
             sed -i -e 's/:30311/:30611/g' ${workspace}/.local/node${i}/config.toml
             sed -i -e 's/:30411/:30311/g' ${workspace}/.local/node${i}/config.toml
@@ -218,9 +251,7 @@ function initNetwork() {
             sed -i -e '/"<nil>"/d' ${workspace}/.local/sentry${i}/config.toml
             sed -i -e 's/:30311/:30611/g' ${workspace}/.local/sentry${i}/config.toml
             sed -i -e 's/:30411/:30311/g' ${workspace}/.local/sentry${i}/config.toml
-            initLog=${workspace}/.local/sentry${i}/init.log
-            ${workspace}/bin/geth --datadir ${workspace}/.local/sentry${i} init --state.scheme path --db.engine pebble ${workspace}/genesis/genesis.json  > "${initLog}" 2>&1
-            rm -f ${workspace}/.local/sentry${i}/*bsc.log*
+            prepare_qa_node "${workspace}/.local/sentry${i}" sentry
         fi
     done
     if [ ${EnableFullNode} = true ]; then
@@ -228,9 +259,7 @@ function initNetwork() {
         sed -i -e 's/:30411/:30311/g' ${workspace}/.local/fullnode0/config.toml
         sed -i -e 's/:30511/:30311/g' ${workspace}/.local/fullnode0/config.toml
         sed -i -e 's/EnableEVNFeatures = true/EnableEVNFeatures = false/g' ${workspace}/.local/fullnode0/config.toml
-        initLog=${workspace}/.local/fullnode0/init.log
-        ${workspace}/bin/geth --datadir ${workspace}/.local/fullnode0 init --state.scheme path --db.engine pebble ${workspace}/genesis/genesis.json  > "${initLog}" 2>&1
-        rm -f ${workspace}/.local/fullnode0/*bsc.log*
+        prepare_qa_node "${workspace}/.local/fullnode0" full
     fi
 }
 
@@ -320,15 +349,19 @@ function native_start() {
 }
 
 function register_stakehub(){
+    local datadir
     for ((i = 0; i < size; i++));do
-        ${workspace}/create-validator/create-validator --consensus-key-dir ${workspace}/keys/validator${i} --vote-key-dir ${workspace}/keys/bls${i} \
-            --password-path ${workspace}/keys/password.txt --amount 20001 --validator-desc Val${i} --rpc-url ${RPC_URL}
+        datadir="${workspace}/.local/node${i}"
+        "${workspace}/create-validator/create-validator" --consensus-key-dir "${datadir}" --vote-key-dir "${datadir}" \
+            --password-path "${datadir}/password.txt" --amount 20001 --validator-desc "Val${i}" --rpc-url "${RPC_URL}"
     done
 }
 
 function remote_reset_config() {
-    rm -rf /mnt/efs/${copyDir}/clusterNetwork
-    cp -r ${workspace}/.local /mnt/efs/${copyDir}/clusterNetwork
+    local dir
+    for dir in "${qa_nodes[@]}"; do
+        cp "${workspace}/.local/$dir/"{config.toml,chaind.sh} "/mnt/efs/${copyDir}/clusterNetwork/$dir/"
+    done
     ips=(${validator_ips_comma//,/ })
     for ((i=0;i<${#ips[@]};i++));do
         dst_id=${ips2ids[${ips[i]}]}
@@ -349,7 +382,12 @@ function remote_reset_config() {
 
 function remote_start() {
     rm -rf /mnt/efs/${copyDir}/clusterNetwork
-    cp -r ${workspace}/.local /mnt/efs/${copyDir}/clusterNetwork
+    # Keep the funded holder and its password on the deployment host.
+    mkdir -p "/mnt/efs/${copyDir}/clusterNetwork"
+    local dir
+    for dir in "${qa_nodes[@]}"; do
+        cp -r "${workspace}/.local/$dir" "/mnt/efs/${copyDir}/clusterNetwork/"
+    done
     for dst_id in ${ips2ids[@]}; do
         # Always stop sentry nodes, regardless of the target setup.
         aws ssm send-command --instance-ids "${dst_id}" --document-name "AWS-RunShellScript"   --parameters commands="sudo service sentry stop"
@@ -394,15 +432,43 @@ function remote_upgrade() {
 
 CMD=$1
 ValidatorIdx=$2
+if [[ "$CMD" == remote_reset || "$CMD" == remote_reset_config ]]; then
+    qa_nodes=()
+    for ((i=0; i<size; i++)); do
+        qa_nodes+=("node$i")
+        if [[ "$EnableSentryNode" == true ]]; then
+            qa_nodes+=("sentry$i")
+        fi
+    done
+    if [[ "$EnableFullNode" == true ]]; then
+        qa_nodes+=(fullnode0)
+    fi
+fi
 case ${CMD} in
-reset)
-    exit_previous
-    create_validator
+reset|remote_reset)
+    if [[ -n "${INIT_HOLDER}" && ! "${INIT_HOLDER}" =~ ^0x[0-9a-fA-F]{40}$ ]]; then
+        echo "INIT_HOLDER must be a public address or empty" >&2
+        exit 1
+    fi
     prepare_bsc_client
+    if [[ ! -x "${workspace}/bin/geth" ]] || ! command -v openssl >/dev/null || ! command -v jq >/dev/null; then
+        echo "Cluster reset requires the BSC client at bin/geth, openssl and jq" >&2
+        exit 1
+    fi
+    if [[ "$CMD" == reset ]]; then
+        exit_previous
+    fi
+    create_accounts
     reset_genesis
     prepare_config
     initNetwork
-    native_start 
+    if [[ "$CMD" == remote_reset ]]; then
+        remote_start
+        sleep 50
+    else
+        native_start
+        sleep 45
+    fi
     register_stakehub
     ;;
 stop)
@@ -415,20 +481,15 @@ restart)
     exit_previous $ValidatorIdx
     native_start $ValidatorIdx
     ;;
-remote_reset)
-    create_validator
-    reset_genesis
-    prepare_config
-    initNetwork
-    remote_start
-    # to prevent stuck
-    sleep 50
-    register_stakehub
-    ;;
 remote_reset_config)
-    create_validator
-    reset_genesis
-    prepare_config
+    # init-network generates missing P2P keys. Only refresh the deployed identities.
+    for dir in "${qa_nodes[@]}"; do
+        key="${workspace}/.local/$dir/geth/nodekey"
+        if [[ ! -s "$key" ]] || ! cmp -s "$key" "/mnt/efs/${copyDir}/clusterNetwork/$dir/geth/nodekey"; then
+            echo "Missing or mismatched $dir nodekey. Restore the deployed .local directory first." >&2
+            exit 1
+        fi
+    done
     initNetwork
     remote_reset_config
     ;;
@@ -439,6 +500,6 @@ register_stakehub)
     register_stakehub
     ;;
 *)
-    echo "Usage: bsc_cluster.sh | reset | stop [vidx]| start [vidx]| restart [vidx]| remote_reset | remote_upgrade | register_stakehub"
+    echo "Usage: bsc_cluster.sh | reset | stop [vidx]| start [vidx]| restart [vidx]| remote_reset | remote_reset_config | remote_upgrade | register_stakehub"
     ;;
 esac
