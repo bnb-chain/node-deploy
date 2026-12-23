@@ -13,12 +13,19 @@ source "${workspace}/.env.example"
 if [[ -f "${workspace}/.env" ]]; then
     source "${workspace}/.env"
 fi
-size=$((BSC_CLUSTER_SIZE))
+source "${workspace}/qa-env-resource/machines_meta.sh"
+validator_ips=(${validator_ips_comma//,/ })
+size=${#validator_ips[@]}
+if [[ "$size" == 0 && ( "$1" == reset || "$1" == remote_* || "$1" == register_stakehub ) ]]; then
+    echo "Set validator_ips_comma in qa-env-resource/machines_meta.sh first" >&2
+    exit 1
+fi
 stateScheme="hash"
 dbEngine="leveldb"
 gcmode="full"
 sleepBeforeStart=15
 sleepAfterStart=10
+copyDir="bsc-qa"
 
 # stop geth client
 function exit_previous() {
@@ -74,7 +81,6 @@ function reset_genesis() {
     mv genesis-template.json.bk genesis-template.json
     mv scripts/init_holders.template.bk scripts/init_holders.template
 
-    poetry install --no-root
     npm install
     rm -rf lib/forge-std
     git clone --depth 1 --branch v1.7.3 --recurse-submodules --shallow-submodules \
@@ -102,23 +108,17 @@ function prepare_config() {
         powers="0x000001d1a94a2000" #2000000000000
         vote_addr="0x$(jq -er .pubkey bls/keystore/*json)"
         echo "${cons_addr},${bbcfee_addrs},${fee_addr},${powers},${vote_addr}" >> ${workspace}/genesis/validators.conf
-        if [ ${EnableSentryNode} = true ]; then
-            mkdir -p ${workspace}/.local/sentry${i}
-        fi
     done
-    if [ ${EnableFullNode} = true ]; then
-        mkdir -p ${workspace}/.local/fullnode0
-    fi
     rm -f ${workspace}/.local/hardforkTime.txt
 
     cd ${workspace}/genesis/
     git checkout HEAD contracts
     sed -i -e  's/alreadyInit = true;/turnLength = 16;alreadyInit = true;/' ${workspace}/genesis/contracts/BSCValidatorSet.sol
     sed -i -e  's/public onlyCoinbase onlyZeroGasPrice {/public onlyCoinbase onlyZeroGasPrice {if (block.number < 2000) return;/' ${workspace}/genesis/contracts/BSCValidatorSet.sol
-    
-    poetry run python -m scripts.generate generate-validators
-    poetry run python -m scripts.generate generate-init-holders "${initHolders}"
-    poetry run python -m scripts.generate dev \
+
+    python3 -m scripts.generate generate-validators
+    python3 -m scripts.generate generate-init-holders "${initHolders}"
+    python3 -m scripts.generate dev \
       --dev-chain-id "${CHAIN_ID}" \
       --init-burn-ratio "1000" \
       --init-felony-slash-scope "60" \
@@ -138,23 +138,56 @@ function prepare_config() {
     cp genesis-dev.json genesis.json
 }
 
+# Render the QA service files without copying the machine inventory to the nodes.
+function prepare_qa_node() (
+    cd "$1"
+    cp "${workspace}"/qa-env-resource/{chaind.sh,init.sh,bsc.service} .
+    if [[ "$2" == validator ]]; then
+        local address
+        address=$(jq -er .address keystore/*)
+        sed -i -e "s/{{validatorAddr}}/0x${address}/g" chaind.sh
+    else
+        cp "${workspace}/.local/node0/hardforkTime.txt" .
+        sed -i -e '/--mine/d' chaind.sh
+    fi
+    if [[ "$2" == sentry ]]; then
+        sed -i -e 's/workdir="validator"/workdir="sentry"/g
+            s/bin="bsc"/bin="sentry"/g
+            s/portInc=0/portInc=2/g' chaind.sh init.sh
+        sed -e 's/validator/sentry/g' -e 's/bsc/sentry/g' bsc.service > sentry.service
+        rm -f bsc.service
+    fi
+
+    [[ "$CMD" != remote_reset_config ]] || return 0
+    local scheme=path engine=pebble
+    if [[ "$1" == "${workspace}/.local/node0" ]]; then
+        scheme=$stateScheme
+        engine=$dbEngine
+    fi
+    "${workspace}/bin/geth" --datadir "$1" init --state.scheme "$scheme" --db.engine "$engine" \
+        "${workspace}/genesis/genesis.json" > init.log 2>&1
+    rm -f ./*bsc.log*
+)
+
 function initNetwork() {
     cd ${workspace}
     # Keep the template unchanged. Never implicitly trust an external INIT_HOLDER.
     local networkConfig="${workspace}/.local/config.toml"
-    cp "${workspace}/config.toml" "$networkConfig"
+    cp "${workspace}/qa-env-resource/config.toml" "$networkConfig"
     if [[ -d "${workspace}/.local/holder" ]] &&
         ! grep -Eq '^[[:space:]]*(\[\[Eth\.Miner\.Mev\.Builders\]\]|Builders[[:space:]]*=)' "$networkConfig"; then
-        printf '\n[[Eth.Miner.Mev.Builders]]\nAddress = "%s"\n' "$INIT_HOLDER" >> "$networkConfig"
+        local holder
+        holder=$(jq -er .address "${workspace}/.local/holder/keystore/"*)
+        printf '\n[[Eth.Miner.Mev.Builders]]\nAddress = "0x%s"\n' "$holder" >> "$networkConfig"
     fi
 
     # geth init-network generates a nodekey in each node's data directory.
     init_extra_args=""
     if [ ${EnableSentryNode} = true ]; then
-        init_extra_args="--init.sentrynode-size ${size} --init.sentrynode-ports 30411"
+        init_extra_args="--init.sentrynode-size ${size} --init.sentrynode-ips ${sentry_ips_comma}"
     fi
     if [ ${EnableFullNode} = true ]; then
-        init_extra_args="${init_extra_args} --init.fullnode-size 1 --init.fullnode-ports 30511"
+        init_extra_args="${init_extra_args} --init.fullnode-size 1 --init.fullnode-ips ${fullnode_ips_comma}"
     fi
     if [ "${RegisterNodeID}" = true ]; then
         if [ "${EnableSentryNode}" = true ]; then
@@ -170,7 +203,13 @@ function initNetwork() {
             init_extra_args="${init_extra_args} --init.evn-validator-whitelist"
         fi
     fi
-    ${workspace}/bin/geth init-network --init.dir ${workspace}/.local --init.size=${size} --config "$networkConfig" ${init_extra_args} ${workspace}/genesis/genesis.json
+    local genesis="${workspace}/genesis/genesis.json"
+    if [[ "$CMD" == remote_reset_config ]]; then
+        genesis="${workspace}/.local/genesis.json"
+        cp "${workspace}/.local/node0/genesis.json" "$genesis"
+    fi
+    "${workspace}/bin/geth" init-network --init.dir "${workspace}/.local" --init.size="${size}" \
+        --init.ips "${validator_ips_comma}" --config "$networkConfig" ${init_extra_args} "$genesis"
     # Newer clients start a MEV gRPC server on the same port for every node.
     # Older clients reject GRPCPort in their TOML config.
     if "${workspace}/bin/geth" --help | grep -q -- '--mev.grpc.disable'; then
@@ -191,28 +230,36 @@ function initNetwork() {
     rm -f ${workspace}/*bsc.log*
     for ((i = 0; i < size; i++)); do
         sed -i -e '/"<nil>"/d' ${workspace}/.local/node${i}/config.toml
-        # init genesis
-        initLog=${workspace}/.local/node${i}/init.log
-        if  [ $i -eq 0 ] ; then
-            ${workspace}/bin/geth --datadir ${workspace}/.local/node${i} init --state.scheme ${stateScheme} --db.engine ${dbEngine} ${workspace}/genesis/genesis.json  > "${initLog}" 2>&1
-        else
-            ${workspace}/bin/geth --datadir ${workspace}/.local/node${i} init --state.scheme path --db.engine pebble ${workspace}/genesis/genesis.json  > "${initLog}" 2>&1
+        prepare_qa_node "${workspace}/.local/node${i}" validator
+        local node_config="${workspace}/.local/node${i}/config.toml"
+        local private_ip="${validator_ips[i]}"
+        # Use the public IP when configured, otherwise use the private IP.
+        local sentry_ip="${ips2publicips[$private_ip]:-${private_ip}}"
+
+        if ! grep -q '^SentryURL[[:space:]]*=' "${node_config}"; then
+            echo "Error: missing SentryURL in ${node_config}" >&2
+            exit 1
         fi
-        rm -f ${workspace}/.local/node${i}/*bsc.log*
+        sed -i -e \
+            "s|^SentryURL[[:space:]]*=.*|SentryURL = \"http://${sentry_ip}:8546\"|" \
+            "${node_config}"
 
         if [ ${EnableSentryNode} = true ]; then
+            sed -i -e 's/:30311/:30611/g' ${workspace}/.local/node${i}/config.toml
+            sed -i -e 's/:30411/:30311/g' ${workspace}/.local/node${i}/config.toml
+
             sed -i -e '/"<nil>"/d' ${workspace}/.local/sentry${i}/config.toml
-            initLog=${workspace}/.local/sentry${i}/init.log
-            ${workspace}/bin/geth --datadir ${workspace}/.local/sentry${i} init --state.scheme path --db.engine pebble ${workspace}/genesis/genesis.json  > "${initLog}" 2>&1
-            rm -f ${workspace}/.local/sentry${i}/*bsc.log*
+            sed -i -e 's/:30311/:30611/g' ${workspace}/.local/sentry${i}/config.toml
+            sed -i -e 's/:30411/:30311/g' ${workspace}/.local/sentry${i}/config.toml
+            prepare_qa_node "${workspace}/.local/sentry${i}" sentry
         fi
     done
     if [ ${EnableFullNode} = true ]; then
         sed -i -e '/"<nil>"/d' ${workspace}/.local/fullnode0/config.toml
+        sed -i -e 's/:30411/:30311/g' ${workspace}/.local/fullnode0/config.toml
+        sed -i -e 's/:30511/:30311/g' ${workspace}/.local/fullnode0/config.toml
         sed -i -e 's/EnableEVNFeatures = true/EnableEVNFeatures = false/g' ${workspace}/.local/fullnode0/config.toml
-        initLog=${workspace}/.local/fullnode0/init.log
-        ${workspace}/bin/geth --datadir ${workspace}/.local/fullnode0 init --state.scheme path --db.engine pebble ${workspace}/genesis/genesis.json  > "${initLog}" 2>&1
-        rm -f ${workspace}/.local/fullnode0/*bsc.log*
+        prepare_qa_node "${workspace}/.local/fullnode0" full
     fi
 }
 
@@ -303,8 +350,6 @@ function native_start() {
 
 function register_stakehub(){
     local datadir
-    # wait feynman enable
-    sleep 45
     for ((i = 0; i < size; i++));do
         datadir="${workspace}/.local/node${i}"
         "${workspace}/create-validator/create-validator" --consensus-key-dir "${datadir}" --vote-key-dir "${datadir}" \
@@ -312,10 +357,143 @@ function register_stakehub(){
     done
 }
 
+function remote_reset_config() {
+    local dir
+    for dir in "${qa_nodes[@]}"; do
+        cp "${workspace}/.local/$dir/"{config.toml,chaind.sh} "/mnt/efs/${copyDir}/clusterNetwork/$dir/"
+    done
+    ips=(${validator_ips_comma//,/ })
+    for ((i=0;i<${#ips[@]};i++));do
+        dst_id=${ips2ids[${ips[i]}]}
+        if [ ${EnableSentryNode} = true ]; then
+            aws ssm send-command --instance-ids "${dst_id}" --document-name "AWS-RunShellScript"   --parameters commands="sudo \cp -f /mnt/efs/${copyDir}/clusterNetwork/sentry${i}/config.toml /server/sentry/"
+	    aws ssm send-command --instance-ids "${dst_id}" --document-name "AWS-RunShellScript"   --parameters commands="sudo \cp -f /mnt/efs/${copyDir}/clusterNetwork/sentry${i}/chaind.sh /server/sentry/"
+        fi
+        aws ssm send-command --instance-ids "${dst_id}" --document-name "AWS-RunShellScript"   --parameters commands="sudo \cp -f /mnt/efs/${copyDir}/clusterNetwork/node${i}/config.toml /server/validator/"
+	aws ssm send-command --instance-ids "${dst_id}" --document-name "AWS-RunShellScript"   --parameters commands="sudo \cp -f /mnt/efs/${copyDir}/clusterNetwork/node${i}/chaind.sh /server/validator/"
+    done
+     if [ ${EnableFullNode} = true ]; then
+        fullnode_ips=(${fullnode_ips_comma//,/ })
+        dst_id=${ips2ids[${fullnode_ips[0]}]}
+        aws ssm send-command --instance-ids "${dst_id}" --document-name "AWS-RunShellScript"   --parameters commands="sudo \cp -f /mnt/efs/${copyDir}/clusterNetwork/fullnode0/config.toml /server/validator/"
+	aws ssm send-command --instance-ids "${dst_id}" --document-name "AWS-RunShellScript"   --parameters commands="sudo \cp -f /mnt/efs/${copyDir}/clusterNetwork/fullnode0/chaind.sh /server/validator/"
+    fi
+}
+
+function remote_start() {
+    rm -rf /mnt/efs/${copyDir}/clusterNetwork
+    # Keep the funded holder and its password on the deployment host.
+    mkdir -p "/mnt/efs/${copyDir}/clusterNetwork"
+    local dir
+    for dir in "${qa_nodes[@]}"; do
+        cp -r "${workspace}/.local/$dir" "/mnt/efs/${copyDir}/clusterNetwork/"
+    done
+    for dst_id in ${ips2ids[@]}; do
+        # Always stop sentry nodes, regardless of the target setup.
+        aws ssm send-command --instance-ids "${dst_id}" --document-name "AWS-RunShellScript"   --parameters commands="sudo service sentry stop"
+        aws ssm send-command --instance-ids "${dst_id}" --document-name "AWS-RunShellScript"   --parameters commands="sudo service bsc stop"
+    done
+    sleep 80
+    cp ${workspace}/bin/geth /mnt/efs/${copyDir}/clusterNetwork/
+    ips=(${validator_ips_comma//,/ })
+    for ((i=0;i<${#ips[@]};i++));do
+        dst_id=${ips2ids[${ips[i]}]}
+        aws ssm send-command --instance-ids "${dst_id}" --document-name "AWS-RunShellScript"   --parameters commands="sudo cp /mnt/efs/${copyDir}/clusterNetwork/geth /tmp/geth && sudo bash -x /mnt/efs/${copyDir}/clusterNetwork/node${i}/init.sh"
+    done
+    if [ ${EnableSentryNode} = true ]; then
+        sleep 20
+        for ((i=0;i<${#ips[@]};i++));do
+            dst_id=${ips2ids[${ips[i]}]}
+            aws ssm send-command --instance-ids "${dst_id}" --document-name "AWS-RunShellScript"   --parameters commands="sudo cp /mnt/efs/${copyDir}/clusterNetwork/geth /tmp/geth && sudo bash -x /mnt/efs/${copyDir}/clusterNetwork/sentry${i}/init.sh"
+        done
+    fi
+    if [ ${EnableFullNode} = true ]; then
+        fullnode_ips=(${fullnode_ips_comma//,/ })
+        dst_id=${ips2ids[${fullnode_ips[0]}]}
+        aws ssm send-command --instance-ids "${dst_id}" --document-name "AWS-RunShellScript"   --parameters commands="sudo cp /mnt/efs/${copyDir}/clusterNetwork/geth /tmp/geth && sudo bash -x /mnt/efs/${copyDir}/clusterNetwork/fullnode0/init.sh"
+    fi
+}
+
+function remote_stop() {
+    if [[ $# -gt 1 || ( $# -eq 1 && "$1" != --clean ) ]]; then
+        echo "Usage: ./bsc_cluster.sh remote_stop [--clean]" >&2
+        return 1
+    fi
+
+    # Sentries share validator hosts. The full node also runs as bsc.
+    local -a hosts=("${validator_ips[@]}")
+    local -A instances=()
+    local ip id command_id failed=0
+    if [[ "$EnableFullNode" == true ]]; then
+        hosts+=("${fullnode_ips_comma%%,*}")
+    fi
+    for ip in "${hosts[@]}"; do
+        if [[ -z "$ip" || -z "${ips2ids[$ip]}" ]]; then
+            echo "Missing QA instance mapping for ${ip:-fullnode}" >&2
+            return 1
+        fi
+        instances["${ips2ids[$ip]}"]=1
+    done
+
+    local commands='set -e
+if [ -d /server/sentry ]; then
+    sudo systemctl stop bsc sentry
+else
+    sudo systemctl stop bsc
+fi'
+    if [[ "$1" == --clean ]]; then
+        commands+='
+for data in /server/validator/geth /server/sentry/geth; do
+    sudo rm -rf -- "$data/chaindata" "$data/triedb" "$data/triecache"
+done'
+    fi
+
+    command_id=$(aws ssm send-command --instance-ids "${!instances[@]}" \
+        --document-name AWS-RunShellScript --max-errors "100%" \
+        --parameters "$(jq -nc --arg cmd "$commands" '{commands:[$cmd]}')" \
+        --query 'Command.CommandId' --output text)
+    echo "Waiting for remote_stop on ${#instances[@]} host(s) (SSM $command_id)"
+    for id in "${!instances[@]}"; do
+        if ! aws ssm wait command-executed --command-id "$command_id" --instance-id "$id"; then
+            echo "Could not confirm remote_stop on $id (SSM $command_id)" >&2
+            failed=1
+        fi
+    done
+    return "$failed"
+}
+
+function remote_upgrade() {
+    cp ${workspace}/bin/geth /mnt/efs/${copyDir}/clusterNetwork/
+    if [ ${EnableSentryNode} = true ]; then
+        cp ${workspace}/qa-env-resource/upgrade-single-sentry.sh /mnt/efs/${copyDir}/clusterNetwork/
+    fi
+    cp ${workspace}/qa-env-resource/upgrade-single-validator.sh /mnt/efs/${copyDir}/clusterNetwork/
+    for dst_id in ${ips2ids[@]}; do
+        if [ ${EnableSentryNode} = true ]; then
+            aws ssm send-command --instance-ids "${dst_id}" --document-name "AWS-RunShellScript" \
+            --parameters commands="sudo cp /mnt/efs/${copyDir}/clusterNetwork/geth /tmp/geth && sudo cp /mnt/efs/${copyDir}/clusterNetwork/upgrade-single-sentry.sh /tmp/ && sudo bash -x /tmp/upgrade-single-sentry.sh"
+        fi
+        aws ssm send-command --instance-ids "${dst_id}" --document-name "AWS-RunShellScript" \
+            --parameters commands="sudo cp /mnt/efs/${copyDir}/clusterNetwork/geth /tmp/geth && sudo cp /mnt/efs/${copyDir}/clusterNetwork/upgrade-single-validator.sh /tmp/ && sudo bash -x /tmp/upgrade-single-validator.sh"
+    done
+}
+
 CMD=$1
 ValidatorIdx=$2
+if [[ "$CMD" == remote_reset || "$CMD" == remote_reset_config ]]; then
+    qa_nodes=()
+    for ((i=0; i<size; i++)); do
+        qa_nodes+=("node$i")
+        if [[ "$EnableSentryNode" == true ]]; then
+            qa_nodes+=("sentry$i")
+        fi
+    done
+    if [[ "$EnableFullNode" == true ]]; then
+        qa_nodes+=(fullnode0)
+    fi
+fi
 case ${CMD} in
-reset)
+reset|remote_reset)
     if [[ -n "${INIT_HOLDER}" && ! "${INIT_HOLDER}" =~ ^0x[0-9a-fA-F]{40}$ ]]; then
         echo "INIT_HOLDER must be a public address or empty" >&2
         exit 1
@@ -325,12 +503,20 @@ reset)
         echo "Cluster reset requires the BSC client at bin/geth, openssl and jq" >&2
         exit 1
     fi
-    exit_previous
+    if [[ "$CMD" == reset ]]; then
+        exit_previous
+    fi
     create_accounts
     reset_genesis
     prepare_config
     initNetwork
-    native_start
+    if [[ "$CMD" == remote_reset ]]; then
+        remote_start
+        sleep 50
+    else
+        native_start
+        sleep 45
+    fi
     register_stakehub
     ;;
 stop)
@@ -343,7 +529,28 @@ restart)
     exit_previous $ValidatorIdx
     native_start $ValidatorIdx
     ;;
+remote_stop)
+    remote_stop "${@:2}"
+    ;;
+remote_reset_config)
+    # init-network generates missing P2P keys. Only refresh the deployed identities.
+    for dir in "${qa_nodes[@]}"; do
+        key="${workspace}/.local/$dir/geth/nodekey"
+        if [[ ! -s "$key" ]] || ! cmp -s "$key" "/mnt/efs/${copyDir}/clusterNetwork/$dir/geth/nodekey"; then
+            echo "Missing or mismatched $dir nodekey. Restore the deployed .local directory first." >&2
+            exit 1
+        fi
+    done
+    initNetwork
+    remote_reset_config
+    ;;
+remote_upgrade)
+    remote_upgrade
+    ;;
+register_stakehub)
+    register_stakehub
+    ;;
 *)
-    echo "Usage: bsc_cluster.sh | reset | stop [vidx]| start [vidx]| restart [vidx]"
+    echo "Usage: bsc_cluster.sh | reset | stop [vidx]| start [vidx]| restart [vidx]| remote_reset | remote_reset_config | remote_stop [--clean] | remote_upgrade | register_stakehub"
     ;;
 esac
