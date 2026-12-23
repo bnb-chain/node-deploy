@@ -414,6 +414,54 @@ function remote_start() {
     fi
 }
 
+function remote_stop() {
+    if [[ $# -gt 1 || ( $# -eq 1 && "$1" != --clean ) ]]; then
+        echo "Usage: ./bsc_cluster.sh remote_stop [--clean]" >&2
+        return 1
+    fi
+
+    # Sentries share validator hosts. The full node also runs as bsc.
+    local -a hosts=("${validator_ips[@]}")
+    local -A instances=()
+    local ip id command_id failed=0
+    if [[ "$EnableFullNode" == true ]]; then
+        hosts+=("${fullnode_ips_comma%%,*}")
+    fi
+    for ip in "${hosts[@]}"; do
+        if [[ -z "$ip" || -z "${ips2ids[$ip]}" ]]; then
+            echo "Missing QA instance mapping for ${ip:-fullnode}" >&2
+            return 1
+        fi
+        instances["${ips2ids[$ip]}"]=1
+    done
+
+    local commands='set -e
+if [ -d /server/sentry ]; then
+    sudo systemctl stop bsc sentry
+else
+    sudo systemctl stop bsc
+fi'
+    if [[ "$1" == --clean ]]; then
+        commands+='
+for data in /server/validator/geth /server/sentry/geth; do
+    sudo rm -rf -- "$data/chaindata" "$data/triedb" "$data/triecache"
+done'
+    fi
+
+    command_id=$(aws ssm send-command --instance-ids "${!instances[@]}" \
+        --document-name AWS-RunShellScript --max-errors "100%" \
+        --parameters "$(jq -nc --arg cmd "$commands" '{commands:[$cmd]}')" \
+        --query 'Command.CommandId' --output text)
+    echo "Waiting for remote_stop on ${#instances[@]} host(s) (SSM $command_id)"
+    for id in "${!instances[@]}"; do
+        if ! aws ssm wait command-executed --command-id "$command_id" --instance-id "$id"; then
+            echo "Could not confirm remote_stop on $id (SSM $command_id)" >&2
+            failed=1
+        fi
+    done
+    return "$failed"
+}
+
 function remote_upgrade() {
     cp ${workspace}/bin/geth /mnt/efs/${copyDir}/clusterNetwork/
     if [ ${EnableSentryNode} = true ]; then
@@ -481,6 +529,9 @@ restart)
     exit_previous $ValidatorIdx
     native_start $ValidatorIdx
     ;;
+remote_stop)
+    remote_stop "${@:2}"
+    ;;
 remote_reset_config)
     # init-network generates missing P2P keys. Only refresh the deployed identities.
     for dir in "${qa_nodes[@]}"; do
@@ -500,6 +551,6 @@ register_stakehub)
     register_stakehub
     ;;
 *)
-    echo "Usage: bsc_cluster.sh | reset | stop [vidx]| start [vidx]| restart [vidx]| remote_reset | remote_reset_config | remote_upgrade | register_stakehub"
+    echo "Usage: bsc_cluster.sh | reset | stop [vidx]| start [vidx]| restart [vidx]| remote_reset | remote_reset_config | remote_stop [--clean] | remote_upgrade | register_stakehub"
     ;;
 esac

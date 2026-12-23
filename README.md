@@ -47,6 +47,12 @@ Use `./bsc_cluster.sh restart`, `start` or `stop` with an optional zero-based va
 Check that `eth_syncing` returns `false` and block hashes match a validator at the same height.
 Use `restart`, `stop` or `clean` in place of `reset`. Logs are in `.local/fullnode/`.
 
+### Stop a QA test
+
+From the controller, run `./bsc_cluster.sh remote_stop` to stop validators, sentries and the full node.
+Add `--clean` to also delete each stopped host's chain database and trie cache.
+Keys, configs, logs, EFS and the controller's `.local/` are preserved.
+
 ## Configuration
 
 Before reset, override [.env.example](.env.example) in `.env` or edit [config.toml](config.toml).
