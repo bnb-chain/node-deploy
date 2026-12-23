@@ -1,90 +1,79 @@
-# Deployment tools of BSC
+# Local BSC test cluster
 
+Three validators on chain `714` by default. RPC binds to all interfaces. Use an isolated host and test keys.
 
-## Installation
-Before proceeding to the next steps, please ensure that the following packages and softwares are well installed in your local machine: 
-- nodejs: v16.15.0
-- npm: 6.14.6
-- go: 1.24+
-- foundry
-- python3 3.12.x
-- poetry
-- jq
+## Quick start
 
+Install the [dependencies](#dependencies). From the repo root, put BSC geth at `bin/geth` or set
+`useLatestBscClient=true` in `.env` to build it on reset.
 
-## Quick Start
-1. Clone this repository
-```bash
-git clone https://github.com/bnb-chain/node-deploy.git
-```
-
-2. For the first time, please execute the following command
-```bash
-pip3 install -r requirements.txt
-```
-
-3. build `create-validator`
+**`reset` deletes `.local/`, including keys and chain data.** Use `restart` to keep them.
 
 ```bash
-# This tool is used to register the validators into StakeHub.
-cd create-validator
-go build
+(cd create-validator && go build) && ./bsc_cluster.sh reset
 ```
 
-4. Configure the cluster
-```
-  You can configure the cluster by modifying the following files:
-   - `config.toml`
-   - `genesis/genesis-template.json`
-   - `genesis/scripts/init_holders.template`
-   - `.env`
-```
-
-5. Setup all nodes.
-two different ways, choose as you like.
-```bash
-bash -x ./bsc_cluster.sh reset # will reset the cluster and start
-# The 'vidx' parameter is optional. If provided, its value must be in the range [0, ${BSC_CLUSTER_SIZE}). If omitted, it affects all clusters.
-bash -x ./bsc_cluster.sh stop [vidx] # Stops the cluster
-bash -x ./bsc_cluster.sh start [vidx] # only start the cluster
-bash -x ./bsc_cluster.sh restart [vidx] # start the cluster after stopping it
-```
-
-6. Setup a full node.
-If you want to run a full node to test snap/full syncing, you can run:
-
-> Attention: it relies on the validator cluster, so you should set up validators by `bsc_cluster.sh` firstly.
+### Verify block production
 
 ```bash
-# reset a full sync node0
-bash +x ./bsc_fullnode.sh reset 0 full
-# reset a snap sync node1
-bash +x ./bsc_fullnode.sh reset 1 snap
-# restart the snap sync node1
-bash +x ./bsc_fullnode.sh restart 1 snap
-# stop the snap sync node1
-bash +x ./bsc_fullnode.sh stop 1 snap
-# clean the snap sync node1
-bash +x ./bsc_fullnode.sh clean 1 snap
-# reset a full sync node as fast node
-bash +x ./bsc_fullnode.sh reset 2 full "--tries-verify-mode none"
-# reset a snap sync node with prune ancient
-bash +x ./bsc_fullnode.sh reset 3 snap "--pruneancient"
+height() { ./bin/geth attach --exec eth.blockNumber http://127.0.0.1:8545; }
+height && sleep 5 && height
 ```
 
-You can see the logs in `.local/fullnode`.
+The second height should be higher. Otherwise check `.local/node0/bsc.log` and `.local/node0/bsc-node.log`.
 
-Generally, you need to wait for the validator to produce a certain amount of blocks before starting the full/snap syncing test, such as 1000 blocks.
+### Test transactions
 
-## Background transactions
+Run one at a time. Both send self-transfers from the funded `.local/holder/` account until Ctrl+C.
+
 ```bash
-## normal tx
-cd txbot
-go build
-./air-drops
-
-## blob tx
-cd txblob
-go build
-./txblob
+(cd txbot && go run .)    # Normal
+(cd txblob && go run .)   # Blob
 ```
+
+Both ignore `.env` and default to `--endpoint http://127.0.0.1:8545` on chain `714`.
+Only `txbot` honors `--chainId`.
+
+## Nodes
+
+Use `./bsc_cluster.sh restart`, `start` or `stop` with an optional zero-based validator index.
+`stop`, `restart` and `reset` can affect other geth processes.
+
+```bash
+./bsc_fullnode.sh reset 0 full  # RPC 8600
+./bsc_fullnode.sh reset 1 snap  # RPC 8601, after a few hundred blocks
+```
+
+Check that `eth_syncing` returns `false` and block hashes match a validator at the same height.
+Use `restart`, `stop` or `clean` in place of `reset`. Logs are in `.local/fullnode/`.
+
+## Configuration
+
+Before reset, override [.env.example](.env.example) in `.env` or edit [config.toml](config.toml).
+
+- A public address in `INIT_HOLDER` skips holder generation. Pass `--keystore <file> --password-file <file>` after `go run .`.
+- MEV defaults to the generated holder. Set `Builders = []` under `[Eth.Miner.Mev]` to disable this or define `[[Eth.Miner.Mev.Builders]]`.
+  The base `GRPCPort` defaults to `18545` on supported clients.
+
+## Upgrade an existing cluster
+
+Treat keys in Git history as exposed. Never commit wallets, passwords or `.env`.
+
+- **Keep the chain.** Remove the old MEV builder from saved configs in `.local/` before `restart`.
+  For snap sync, set `SnapshotCache = 64` under `[Eth]` on validators with zero cache.
+  If `.local/holder/` is missing, fund a new test account and pass both wallet flags.
+- **Rotate keys.** Clear `INIT_HOLDER` and run `reset`. Switch scripts from `keys/` to `.local/node<N>/` and refresh address and node ID allowlists.
+
+## Dependencies
+
+Use Go 1.24+ and Python 3.12. Building geth requires Make and the Go version in its `go.mod` (1.25.0 for `ce9badd0`).
+
+| Tools | macOS reference versions |
+| --- | --- |
+| BSC geth / Go | 1.8.2 (`ce9badd0`) / 1.27.4 |
+| Node.js / npm | 26.14.0 / 11.21.3 |
+| Python / Poetry | 3.12.16 / 2.5.2 |
+| Foundry / forge-std | 1.7.1 / 1.7.3 (`reset` fetches forge-std) |
+| Solidity | 0.6.4 and 0.8.17 (batched `solc-js` builds) |
+| Bash / Git / GNU Make | 3.2.57 / 2.50.1 / 3.81 |
+| jq / curl / `openssl` | 1.7.1 / 8.7.1 / LibreSSL 3.3.6 |

@@ -2,13 +2,17 @@
 
 # Exit script on error
 set -e
+umask 077
 
 basedir=$(
     cd $(dirname $0)
     pwd
 )
 workspace=${basedir}
-source ${workspace}/.env
+source "${workspace}/.env.example"
+if [[ -f "${workspace}/.env" ]]; then
+    source "${workspace}/.env"
+fi
 size=$((BSC_CLUSTER_SIZE))
 stateScheme="hash"
 dbEngine="leveldb"
@@ -23,13 +27,26 @@ function exit_previous() {
     sleep ${sleepBeforeStart}
 }
 
-function create_validator() {
-    rm -rf ${workspace}/.local
-    mkdir -p ${workspace}/.local
+function create_accounts() {
+    local geth="${workspace}/bin/geth"
+    local root="${workspace}/.local"
+    local datadir
+    rm -rf "${root}"
+    mkdir "${root}"
+
+    if [[ -z "${INIT_HOLDER}" ]]; then
+        mkdir "${root}/holder"
+        openssl rand -hex 32 > "${root}/holder/password.txt"
+        "${geth}" --datadir "${root}/holder" account new --password "${root}/holder/password.txt"
+        INIT_HOLDER="0x$(jq -er .address "${root}/holder/keystore/"*)"
+    fi
 
     for ((i = 0; i < size; i++)); do
-        cp -r ${workspace}/keys/validator${i} ${workspace}/.local/
-        cp -r ${workspace}/keys/bls${i} ${workspace}/.local/
+        datadir="${root}/node${i}"
+        mkdir "${datadir}"
+        openssl rand -hex 32 > "${datadir}/password.txt"
+        "${geth}" --datadir "${datadir}" account new --password "${datadir}/password.txt"
+        "${geth}" --datadir "${datadir}" bls account new --blspassword "${datadir}/password.txt"
     done
 }
 
@@ -60,33 +77,30 @@ function reset_genesis() {
     poetry install --no-root
     npm install
     rm -rf lib/forge-std
-    forge install --no-git foundry-rs/forge-std@v1.7.3
-    cd lib/forge-std/lib
-    rm -rf ds-test
-    git clone https://github.com/dapphub/ds-test
+    git clone --depth 1 --branch v1.7.3 --recurse-submodules --shallow-submodules \
+        https://github.com/foundry-rs/forge-std.git lib/forge-std
 }
 
 function prepare_config() {
     rm -f ${workspace}/genesis/validators.conf
 
+    # The Solidity templates require a checksummed address literal.
+    cd "${workspace}/genesis"
+    INIT_HOLDER=$(node -p 'require("web3").utils.toChecksumAddress(process.argv[1])' "${INIT_HOLDER}")
+
     passedHardforkTime=$(expr $(date +%s) + ${PASSED_FORK_DELAY})
     echo "passedHardforkTime "${passedHardforkTime} > ${workspace}/.local/hardforkTime.txt
     initHolders=${INIT_HOLDER}
     for ((i = 0; i < size; i++)); do
-        for f in ${workspace}/.local/validator${i}/keystore/*; do
-            cons_addr="0x$(cat ${f} | jq -r .address)"
-            initHolders=${initHolders}","${cons_addr}
-            fee_addr=${cons_addr}
-        done
-
         targetDir=${workspace}/.local/node${i}
-        mkdir -p ${targetDir} && cd ${targetDir}
-        cp ${workspace}/keys/password.txt ./
+        cd "${targetDir}"
+        cons_addr="0x$(jq -er .address keystore/*)"
+        initHolders="${initHolders},${cons_addr}"
+        fee_addr=${cons_addr}
         cp ${workspace}/.local/hardforkTime.txt ./
         bbcfee_addrs=${fee_addr}
         powers="0x000001d1a94a2000" #2000000000000
-        mv ${workspace}/.local/bls${i}/bls ./ && rm -rf ${workspace}/.local/bls${i}
-        vote_addr=0x$(cat ./bls/keystore/*json | jq .pubkey | sed 's/"//g')
+        vote_addr="0x$(jq -er .pubkey bls/keystore/*json)"
         echo "${cons_addr},${bbcfee_addrs},${fee_addr},${powers},${vote_addr}" >> ${workspace}/genesis/validators.conf
         if [ ${EnableSentryNode} = true ]; then
             mkdir -p ${workspace}/.local/sentry${i}
@@ -126,20 +140,15 @@ function prepare_config() {
 
 function initNetwork() {
     cd ${workspace}
-    for ((i = 0; i < size; i++)); do
-        mkdir ${workspace}/.local/node${i}/geth
-        cp ${workspace}/keys/validator-nodekey${i} ${workspace}/.local/node${i}/geth/nodekey
-        mv ${workspace}/.local/validator${i}/keystore ${workspace}/.local/node${i}/ && rm -rf ${workspace}/.local/validator${i}
-        if [ ${EnableSentryNode} = true ]; then
-            mkdir ${workspace}/.local/sentry${i}/geth
-            cp ${workspace}/keys/sentry-nodekey${i} ${workspace}/.local/sentry${i}/geth/nodekey
-        fi
-    done
-    if [ ${EnableFullNode} = true ]; then
-        mkdir ${workspace}/.local/fullnode0/geth
-        cp ${workspace}/keys/fullnode-nodekey0 ${workspace}/.local/fullnode0/geth/nodekey
+    # Keep the template unchanged. Never implicitly trust an external INIT_HOLDER.
+    local networkConfig="${workspace}/.local/config.toml"
+    cp "${workspace}/config.toml" "$networkConfig"
+    if [[ -d "${workspace}/.local/holder" ]] &&
+        ! grep -Eq '^[[:space:]]*(\[\[Eth\.Miner\.Mev\.Builders\]\]|Builders[[:space:]]*=)' "$networkConfig"; then
+        printf '\n[[Eth.Miner.Mev.Builders]]\nAddress = "%s"\n' "$INIT_HOLDER" >> "$networkConfig"
     fi
-    
+
+    # geth init-network generates a nodekey in each node's data directory.
     init_extra_args=""
     if [ ${EnableSentryNode} = true ]; then
         init_extra_args="--init.sentrynode-size ${size} --init.sentrynode-ports 30411"
@@ -161,7 +170,24 @@ function initNetwork() {
             init_extra_args="${init_extra_args} --init.evn-validator-whitelist"
         fi
     fi
-    ${workspace}/bin/geth init-network --init.dir ${workspace}/.local --init.size=${size} --config ${workspace}/config.toml ${init_extra_args} ${workspace}/genesis/genesis.json
+    ${workspace}/bin/geth init-network --init.dir ${workspace}/.local --init.size=${size} --config "$networkConfig" ${init_extra_args} ${workspace}/genesis/genesis.json
+    # Newer clients start a MEV gRPC server on the same port for every node.
+    # Older clients reject GRPCPort in their TOML config.
+    if "${workspace}/bin/geth" --help | grep -q -- '--mev.grpc.disable'; then
+        local config grpcPort
+        grpcPort=$(awk '/^GRPCPort = / {print $3; exit}' "${workspace}/.local/node0/config.toml")
+        grpcPort=${grpcPort:-18545}
+        for config in "${workspace}"/.local/{node,sentry,fullnode}*/config.toml; do
+            [[ -f "$config" ]] || continue
+            awk -v port="$grpcPort" '
+                /^GRPCPort = / {next}
+                {print}
+                /^\[Eth\.Miner\.Mev\]$/ {print "GRPCPort = " port}
+            ' "$config" > "$config.tmp"
+            mv "$config.tmp" "$config"
+            grpcPort=$((grpcPort + 1))
+        done
+    fi
     rm -f ${workspace}/*bsc.log*
     for ((i = 0; i < size; i++)); do
         sed -i -e '/"<nil>"/d' ${workspace}/.local/node${i}/config.toml
@@ -276,11 +302,13 @@ function native_start() {
 }
 
 function register_stakehub(){
+    local datadir
     # wait feynman enable
     sleep 45
     for ((i = 0; i < size; i++));do
-        ${workspace}/create-validator/create-validator --consensus-key-dir ${workspace}/keys/validator${i} --vote-key-dir ${workspace}/keys/bls${i} \
-            --password-path ${workspace}/keys/password.txt --amount 20001 --validator-desc Val${i} --rpc-url ${RPC_URL}
+        datadir="${workspace}/.local/node${i}"
+        "${workspace}/create-validator/create-validator" --consensus-key-dir "${datadir}" --vote-key-dir "${datadir}" \
+            --password-path "${datadir}/password.txt" --amount 20001 --validator-desc "Val${i}" --rpc-url "${RPC_URL}"
     done
 }
 
@@ -288,9 +316,17 @@ CMD=$1
 ValidatorIdx=$2
 case ${CMD} in
 reset)
-    exit_previous
-    create_validator
+    if [[ -n "${INIT_HOLDER}" && ! "${INIT_HOLDER}" =~ ^0x[0-9a-fA-F]{40}$ ]]; then
+        echo "INIT_HOLDER must be a public address or empty" >&2
+        exit 1
+    fi
     prepare_bsc_client
+    if [[ ! -x "${workspace}/bin/geth" ]] || ! command -v openssl >/dev/null || ! command -v jq >/dev/null; then
+        echo "Cluster reset requires the BSC client at bin/geth, openssl and jq" >&2
+        exit 1
+    fi
+    exit_previous
+    create_accounts
     reset_genesis
     prepare_config
     initNetwork
