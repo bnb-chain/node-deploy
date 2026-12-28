@@ -232,9 +232,9 @@ function start_node() {
     nohup ${geth_bin} --config ${datadir}/config.toml \
         --datadir ${datadir} \
         --nodekey ${datadir}/geth/nodekey \
-        --rpc.allow-unprotected-txs --allow-insecure-unlock \
-        --ws --ws.addr 0.0.0.0 --ws.port ${ws_port} \
-        --http --http.addr 0.0.0.0 --http.port ${http_port} --http.corsdomain "*" \
+        --rpc.allow-unprotected-txs \
+        --ws --ws.addr 127.0.0.1 --ws.port ${ws_port} \
+        --http --http.addr 127.0.0.1 --http.port ${http_port} --http.vhosts localhost \
         --metrics --metrics.addr localhost --metrics.port ${metrics_port} \
         --pprof --pprof.addr localhost --pprof.port ${pprof_port} \
         --gcmode ${gcmode} --syncmode full --monitor.maliciousvote \
@@ -251,7 +251,7 @@ function start_node() {
         --override.breatheblockinterval ${BreatheBlockInterval} \
         --override.minforblobrequest ${MinBlocksForBlobRequests} \
         --override.defaultextrareserve ${DefaultExtraReserveForBlobRequests} \
-        $( [ "${type}" = "node" ] && echo "--mine --vote --unlock ${cons_addr} --miner.etherbase ${cons_addr} --password ${datadir}/password.txt --blspassword ${datadir}/password.txt" ) \
+        $( [ "${type}" = "node" ] && echo "--mine --vote --allow-insecure-unlock --unlock ${cons_addr} --miner.etherbase ${cons_addr} --password ${datadir}/password.txt --blspassword ${datadir}/password.txt" ) \
         >> ${datadir}/bsc-node.log 2>&1 &
 }
 

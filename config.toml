@@ -44,12 +44,11 @@ Lifetime = 10800000000000
 
 [Node]
 IPCPath = "geth.ipc"
-HTTPHost = "0.0.0.0"
-InsecureUnlockAllowed = true
+HTTPHost = "127.0.0.1"
 HTTPPort = 8545
-HTTPVirtualHosts = ["*"]
+HTTPVirtualHosts = ["localhost"]
 HTTPModules = ["eth", "mev", "net", "web3", "txpool", "parlia", "debug"]
-WSHost = "0.0.0.0"
+WSHost = "127.0.0.1"
 WSPort = 8545
 EnableEVNFeatures = true
 EnableQuickBlockFetching = true
