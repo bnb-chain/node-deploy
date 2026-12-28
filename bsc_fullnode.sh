@@ -76,9 +76,9 @@ function start() {
     mevFlags+=(--mev.grpc.disable)
   fi
   nohup "$geth" --config "$dst/config.toml" --port $(( 31000 + index )) "${mevFlags[@]}" \
-  --datadir "$dst" --rpc.allow-unprotected-txs --allow-insecure-unlock \
-  --ws.addr 0.0.0.0 --ws.port "$rpcPort" --http --http.addr 0.0.0.0 --http.port "$rpcPort" --http.corsdomain "*" \
-  --metrics --metrics.addr 0.0.0.0 --metrics.port $(( 6100 + $index )) \
+  --datadir "$dst" --rpc.allow-unprotected-txs \
+  --ws --ws.addr 127.0.0.1 --ws.port "$rpcPort" --http --http.addr 127.0.0.1 --http.port "$rpcPort" --http.vhosts localhost \
+  --metrics --metrics.addr 127.0.0.1 --metrics.port $(( 6100 + $index )) \
   --gcmode $gcmode --syncmode $syncmode --state.scheme ${stateScheme} $extraflags \
   --rialtohash ${rialtoHash} --override.passedforktime ${PassedForkTime} --override.lorentz ${PassedForkTime} --override.maxwell ${PassedForkTime} \
   --override.fermi ${PassedForkTime} --override.osaka ${PassedForkTime} --override.mendel ${PassedForkTime} --override.pasteur ${PassedForkTime} --override.jenner ${LastHardforkTime} \

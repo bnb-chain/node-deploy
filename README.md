@@ -1,6 +1,7 @@
 # Local BSC test cluster
 
-Three validators on chain `714` by default. RPC binds to all interfaces. Use an isolated host and test keys.
+Three validators on chain `714` by default. HTTP and WebSocket RPC listen on `127.0.0.1`.
+Validators keep their accounts unlocked. Use only test keys on an isolated host with trusted local users.
 
 ## Quick start
 
